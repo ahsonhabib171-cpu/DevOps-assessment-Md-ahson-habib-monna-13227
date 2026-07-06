@@ -1,0 +1,14 @@
+node_modules/
+npm-debug.log*
+.env
+.env.local
+coverage/
+.terraform/
+*.tfstate
+*.tfstate.backup
+.DS_Store
+dist/
+build/
+
+# Generated evidence export, produced by scripts/export_git_evidence.sh
+git_history_export.txt
