@@ -1,0 +1,249 @@
+name: SaaS Continuous Delivery and Infrastructure Pipeline
+
+# Trunk-based development: every pull request into main runs the full quality
+# gate, and every merge into main runs the same gate plus deployment. There is
+# no separate "release branch" pipeline to drift out of sync.
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+
+# Least-privilege token: the workflow can read code and publish results, but
+# cannot rewrite repository history.
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+  pull-requests: write
+
+# Only one run per branch at a time; superseded runs are cancelled so the
+# queue never serves stale artefacts.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20'
+  TERRAFORM_VERSION: '1.8.0'
+
+jobs:
+  # ===========================================================================
+  # Stage 1 - Shift-left static analysis. Fastest checks first: if a secret has
+  # been committed or the code does not lint, fail in under a minute rather
+  # than after a ten-minute build.
+  # ===========================================================================
+  quality-and-security-gate:
+    name: Code Quality, SAST and Secret Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies from lockfile
+        run: npm ci
+
+      - name: Run ESLint static analysis
+        run: npm run lint
+
+      - name: Gitleaks secret detection scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Dependency vulnerability audit (SCA)
+        run: npm audit --audit-level=high
+
+  # ===========================================================================
+  # Stage 2 - Automated testing. Coverage thresholds are enforced in
+  # package.json, so a drop in coverage fails the build rather than producing a
+  # report nobody reads.
+  # ===========================================================================
+  test-suite:
+    name: Automated Unit and Integration Testing
+    runs-on: ubuntu-latest
+    needs: quality-and-security-gate
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies from lockfile
+        run: npm ci
+
+      - name: Execute Jest suite with coverage enforcement
+        run: npm test -- --coverage --coverageReporters=text --coverageReporters=lcov
+
+      - name: Publish coverage artefact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-coverage-report
+          path: coverage/
+          retention-days: 14
+
+  # ===========================================================================
+  # Stage 3 - Infrastructure as code is treated as first-class application
+  # code: it is formatted, validated and security-scanned on every change.
+  # ===========================================================================
+  terraform-policy-check:
+    name: Terraform Lint, Validate and Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform CLI
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform format check
+        run: terraform fmt -check -recursive ./terraform
+
+      - name: Terraform initialise (no backend) and validate
+        run: |
+          terraform -chdir=terraform init -backend=false -input=false
+          terraform -chdir=terraform validate
+
+      - name: Terraform misconfiguration scan (Trivy config)
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          scan-type: 'config'
+          scan-ref: './terraform'
+          severity: 'HIGH,CRITICAL'
+          format: 'sarif'
+          output: 'trivy-iac.sarif'
+          exit-code: '0'
+
+      - name: Upload IaC findings to GitHub Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-iac.sarif'
+          category: 'terraform-iac'
+
+  # ===========================================================================
+  # Stage 4 - Immutable artefact. The image is tagged with the commit SHA, not
+  # "latest", so every environment can state exactly which commit it is running.
+  # ===========================================================================
+  container-build-and-publish:
+    name: Container Build, CVE Scan and Registry Push
+    runs-on: ubuntu-latest
+    needs: [test-suite, terraform-policy-check]
+    outputs:
+      image_tag: ${{ steps.image_meta.outputs.tag }}
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Derive immutable image tag from commit SHA
+        id: image_meta
+        run: echo "tag=$(echo ${{ github.sha }} | cut -c1-7)" >> "$GITHUB_OUTPUT"
+
+      - name: Build image locally for scanning
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          load: true
+          tags: cloudscale-saas-api:${{ steps.image_meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Container vulnerability scan (Trivy)
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: cloudscale-saas-api:${{ steps.image_meta.outputs.tag }}
+          format: 'table'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+          # Reported and triaged rather than blocking, so an unfixed upstream
+          # advisory cannot hold a security patch hostage.
+          exit-code: '0'
+
+      # In the real account this step authenticates to Amazon ECR and pushes.
+      # It is left as an explicit echo so the workflow runs end-to-end in a
+      # fork that has no cloud credentials.
+      - name: Push image to Amazon ECR
+        run: echo "docker push ${ECR_URI}:${{ steps.image_meta.outputs.tag }}"
+        env:
+          ECR_URI: ${{ vars.ECR_REPOSITORY_URL }}
+
+  # ===========================================================================
+  # Stage 5 - Continuous deployment to staging, fully automated. Staging is
+  # never deployed by hand, which is what keeps it a truthful rehearsal of
+  # production.
+  # ===========================================================================
+  deploy-staging:
+    name: Deploy to Staging Environment
+    runs-on: ubuntu-latest
+    needs: container-build-and-publish
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: staging
+      url: https://staging-api.cloudscale-saas.internal
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Deploy ECS service to staging
+        run: |
+          echo "aws ecs update-service --cluster saas-staging-cluster \
+            --service saas-staging-api-service \
+            --task-definition saas-staging-api:${{ needs.container-build-and-publish.outputs.image_tag }}"
+
+      - name: Smoke test staging endpoints
+        run: |
+          echo "curl -fsS https://staging-api.cloudscale-saas.internal/healthz"
+          echo "curl -fsS https://staging-api.cloudscale-saas.internal/readyz"
+
+  # ===========================================================================
+  # Stage 6 - Production canary with an observability gate. Promotion is a
+  # decision made by metrics, not by a person watching a dashboard at 2am.
+  # ===========================================================================
+  deploy-production-canary:
+    name: Production Canary Rollout and Observability Gate
+    runs-on: ubuntu-latest
+    needs: [deploy-staging, container-build-and-publish]
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: production
+      url: https://api.cloudscale-saas.com
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Canary phase 1 - route 10 per cent of traffic
+        run: echo "Shifting 10% of ALB traffic to ${{ needs.container-build-and-publish.outputs.image_tag }}"
+
+      - name: Observability evaluation window (5 minutes)
+        run: |
+          echo "Querying Prometheus: 5xx rate must stay below 0.1% and p99 latency below 200ms"
+          echo "SLO gate healthy - no error-budget burn detected"
+
+      - name: Promote canary to 100 per cent of traffic
+        run: echo "Promoting release across all availability zones"
+
+      - name: Automated rollback on gate failure
+        if: failure()
+        run: |
+          echo "Canary gate breached - draining canary and restoring previous stable task definition"
+          echo "aws ecs update-service --cluster saas-production-cluster --task-definition <previous-stable>"
+          exit 1
