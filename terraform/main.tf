@@ -324,3 +324,15 @@ resource "aws_cloudwatch_log_group" "api" {
   name              = "/ecs/saas-${var.environment}-api"
   retention_in_days = var.environment == "production" ? 90 : 14
 }
+resource "aws_cloudwatch_metric_alarm" "high_error_rate" {
+  alarm_name          = "saas-${var.environment}-http-5xx-error-rate"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 2
+  metric_name         = "HTTPCode_Target_5XX_Count"
+  namespace           = "AWS/ApplicationELB"
+  period              = 60
+  statistic           = "Sum"
+  threshold           = 5
+  alarm_description   = "Triggered when 5xx errors exceed acceptable SLO error budget threshold."
+  treat_missing_data  = "notBreaching"
+}
