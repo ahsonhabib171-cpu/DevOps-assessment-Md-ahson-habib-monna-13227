@@ -59,3 +59,27 @@ docker compose up --build      # http://localhost:8080/healthz, Prometheus on :9
 No credential is committed. The RDS master password is generated at apply time by
 `random_password` and written to AWS Secrets Manager; the ECS task definition
 injects it by ARN at runtime. Gitleaks runs on every pull request to keep it that way.
+
+## Publishing this to GitHub (optional)
+
+The assessment accepts either an appendix or a linked repository, so pushing is not
+required — the bundled `.git` directory already carries the full history. Pushing does,
+however, produce one piece of evidence a local repository cannot: an actual pipeline run.
+
+```bash
+git remote add origin https://github.com/<your-username>/saas-devops-modernisation.git
+git push -u origin main
+git push origin --tags
+```
+
+Notes before pushing:
+
+- Pushing all tags matters. `git push` alone does not send `v1.0.0`, `v1.0.1` or `v1.1.0`,
+  and the tagged release is an explicit assessment requirement.
+- The feature branches are local only. Push them with `git push origin --all` if you want
+  the branch structure visible in the GitHub UI as well as in the commit graph.
+- Uploading SARIF results to the Security tab needs GitHub Advanced Security, which is not
+  available on free private repositories. That step is marked `continue-on-error` so the
+  build stays green either way; the scan still runs and its findings appear in the job log.
+- The deploy jobs are guarded to `main` and use `echo` in place of real AWS calls, so the
+  workflow completes end to end without cloud credentials.
