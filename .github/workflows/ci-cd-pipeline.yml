@@ -252,3 +252,5 @@ jobs:
           echo "Canary gate breached - draining canary and restoring previous stable task definition"
           echo "aws ecs update-service --cluster saas-production-cluster --task-definition <previous-stable>"
           exit 1
+
+          
